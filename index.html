@@ -394,6 +394,7 @@
         filterShiftId: 'ALL',
         pngDataUrl: null,
         newShiftColorIdx: 4,
+        useWeekdayMinCounts: false, // 요일별 최소인력 별도 지정 사용 여부 (기본: 꺼짐)
       };
 
       // 빈 직원 객체 생성
@@ -438,6 +439,40 @@
       function getRequiredRanks(shift) {
         if (!shift || !Array.isArray(shift.requiredRanks)) return [];
         return shift.requiredRanks.filter((r) => typeof r === 'string' && r.trim() !== '');
+      }
+
+      // 근무형태의 요일별 최소인력(7일 전체)을 항상 완전한 객체로 보정해 반환
+      //  - 값이 없는 요일은 기본 최소인력(minCount)으로 채웁니다.
+      function ensureWeekdayMinCounts(shift) {
+        if (!shift) return {};
+        const base = Math.max(0, Number(shift.minCount) || 0);
+        const source = shift.weekdayMinCounts && typeof shift.weekdayMinCounts === 'object' ? shift.weekdayMinCounts : {};
+        const counts = {};
+        DAYS_OF_WEEK.forEach((d) => {
+          const raw = source[d.id];
+          counts[d.id] =
+            raw === undefined || raw === null || String(raw).trim() === ''
+              ? base
+              : Math.max(0, Number(raw) || 0);
+        });
+        shift.weekdayMinCounts = counts;
+        return counts;
+      }
+
+      // 해당 요일(JS getDay(): 월1~토6, 일0)의 근무형태별 최소 인력
+      //  - 요일별 별도 지정이 꺼져 있으면 기존처럼 shift.minCount 를 사용합니다.
+      function getShiftMinCount(shift, dayOfWeek) {
+        if (
+          shift &&
+          state.useWeekdayMinCounts &&
+          shift.weekdayMinCounts &&
+          shift.weekdayMinCounts[dayOfWeek] !== undefined &&
+          shift.weekdayMinCounts[dayOfWeek] !== null &&
+          String(shift.weekdayMinCounts[dayOfWeek]).trim() !== ''
+        ) {
+          return Number(shift.weekdayMinCounts[dayOfWeek]) || 0;
+        }
+        return Number(shift && shift.minCount) || 0;
       }
 
       function showToast(type, title, detail = '') {
@@ -656,6 +691,8 @@
             const dow = new Date(year, month - 1, day).getDay();
             const dayLabel = DAY_ID_TO_LABEL[dow] || '';
             const dateStr = `${month}월 ${day}일 (${dayLabel})`;
+            // 해당 날짜(요일) 기준 근무형태별 최소 인력
+            const minFor = (shift) => getShiftMinCount(shift, dow);
 
             dailyAssignments[day] = {};
             shiftIds.forEach((sId) => {
@@ -712,7 +749,7 @@
               for (const sId of emp.allowedShifts) {
                 const shift = shiftMap.get(sId);
                 const curCnt = todayShiftCounts[sId];
-                const minCnt = shift.minCount;
+                const minCnt = minFor(shift);
 
                 let cost = 0;
                 // 1순위: 옵션2 (절대 배제) 강력 회피
@@ -762,7 +799,7 @@
             for (let pass = 0; pass < 3; pass++) {
               let improved = false;
               for (const needShift of state.shiftTypes) {
-                while (todayShiftCounts[needShift.id] < needShift.minCount) {
+                while (todayShiftCounts[needShift.id] < minFor(needShift)) {
                   let bestCandidate = null;
                   let bestMoveDelta = Infinity;
 
@@ -773,7 +810,7 @@
 
                     const curShiftObj = shiftMap.get(curS);
                     // 현재 근무조가 최소 인력 초과 상태일 때만 이동 허용
-                    if (todayShiftCounts[curS] <= curShiftObj.minCount) continue;
+                    if (todayShiftCounts[curS] <= minFor(curShiftObj)) continue;
 
                     const prevShift = day > 1 ? empDailyShift[emp.id][day - 1] : null;
                     const oldRuleCost =
@@ -846,7 +883,7 @@
               for (const reqShift of state.shiftTypes) {
                 const reqRanks = getRequiredRanks(reqShift);
                 if (reqRanks.length === 0) continue;
-                if (reqShift.minCount <= 0 && todayShiftCounts[reqShift.id] <= 0) continue;
+                if (minFor(reqShift) <= 0 && todayShiftCounts[reqShift.id] <= 0) continue;
                 if (countRankInShift(reqShift.id, reqRanks) > 0) continue;
 
                 // (1) 다른 근무형태에서 필수 직급 인력 1명 이동
@@ -861,7 +898,7 @@
                   const curShiftObj = shiftMap.get(curS);
                   if (!curShiftObj) continue;
                   // 이동 후 현재 근무형태가 최소 인력 미달이 되면 제외
-                  if (todayShiftCounts[curS] - 1 < curShiftObj.minCount) continue;
+                  if (todayShiftCounts[curS] - 1 < minFor(curShiftObj)) continue;
 
                   // 현재 근무형태의 필수 직급 조건을 깨는지 확인
                   const curReqRanks = getRequiredRanks(curShiftObj);
@@ -975,13 +1012,14 @@
             // 당일 근무형태별 최소 인력 미달 여부 검사
             for (const shift of state.shiftTypes) {
               const assignedCnt = dailyAssignments[day][shift.id].length;
-              if (shift.minCount > 0 && assignedCnt < shift.minCount) {
-                const shortage = shift.minCount - assignedCnt;
+              const shiftMin = minFor(shift);
+              if (shiftMin > 0 && assignedCnt < shiftMin) {
+                const shortage = shiftMin - assignedCnt;
                 penaltyScore += shortage * 80000;
                 warnings.push({
                   type: 'UNDERSTAFFED',
                   dateStr,
-                  message: `[최소 인력 미달] ${shift.name} 근무 최소 인력 ${shift.minCount}명 중 ${assignedCnt}명 배정 (${shortage}명 부족)`,
+                  message: `[최소 인력 미달] ${shift.name} 근무 최소 인력 ${shiftMin}명 중 ${assignedCnt}명 배정 (${shortage}명 부족)`,
                 });
               }
             }
@@ -991,7 +1029,7 @@
               const reqRanks = getRequiredRanks(shift);
               if (reqRanks.length === 0) continue;
               const assignedList = dailyAssignments[day][shift.id] || [];
-              if (shift.minCount <= 0 && assignedList.length === 0) continue;
+              if (minFor(shift) <= 0 && assignedList.length === 0) continue;
               const matchedRanks = assignedList.filter((e) => reqRanks.includes(e.rank)).length;
               if (matchedRanks === 0) {
                 penaltyScore += 200000;
@@ -1118,6 +1156,16 @@
         });
         rows.push([]);
 
+        // 요일별 최소인력 (구버전 호환: 이 섹션이 없는 파일도 그대로 읽을 수 있음)
+        rows.push(['[요일별최소인력]']);
+        rows.push(['사용여부', state.useWeekdayMinCounts ? 'Y' : 'N']);
+        rows.push(['코드', ...DAYS_OF_WEEK.map((d) => d.label)]);
+        state.shiftTypes.forEach((st) => {
+          const counts = ensureWeekdayMinCounts(st);
+          rows.push([st.id, ...DAYS_OF_WEEK.map((d) => counts[d.id])]);
+        });
+        rows.push([]);
+
         rows.push(['[배제규칙설정]']);
         rows.push(['규칙유형', '전날근무', '다음날근무']);
         state.transitionRules.forEach((rule) => {
@@ -1227,6 +1275,8 @@
         const parsedShifts = [];
         const parsedRules = [];
         const parsedEmployees = [];
+        const parsedWeekdayCounts = {};
+        let parsedWeekdayUse = false;
 
         for (let i = 0; i < rows.length; i++) {
           const cells = (rows[i] || []).map((c) => (c === null || c === undefined ? '' : String(c).trim()));
@@ -1237,6 +1287,7 @@
           if (first === '[연차설정]') { section = 'RANKS'; continue; }
           if (first === '[근무형태설정]') { section = 'SHIFTS'; continue; }
           if (first === '[배제규칙설정]') { section = 'RULES'; continue; }
+          if (first === '[요일별최소인력]') { section = 'WEEKDAY'; continue; }
           if (first === '[직원목록]') { section = 'EMPLOYEES'; continue; }
           if (/^\[.+\]$/.test(first)) { section = null; continue; }
 
@@ -1263,6 +1314,23 @@
             if (!parsedShifts.some((s) => s.id === code)) {
               parsedShifts.push({ id: code, name, minCount, colorIdx, requiredRanks });
             }
+          } else if (section === 'WEEKDAY') {
+            if (first === '사용여부') {
+              const rawUse = (cells[1] || '').toUpperCase();
+              parsedWeekdayUse = rawUse === 'Y' || rawUse === 'TRUE' || rawUse === '1' || cells[1] === '사용';
+              continue;
+            }
+            if (first === '코드') continue;
+            const code = first.toUpperCase();
+            if (!code) continue;
+            const counts = {};
+            DAYS_OF_WEEK.forEach((d, dIdx) => {
+              const raw = cells[dIdx + 1];
+              counts[d.id] = raw === undefined || raw === null || String(raw).trim() === ''
+                ? null
+                : Math.max(0, Number(raw) || 0);
+            });
+            parsedWeekdayCounts[code] = counts;
           } else if (section === 'RULES') {
             if (first === '규칙유형') continue;
             const fromShift = (cells[1] || '').toUpperCase();
@@ -1346,6 +1414,24 @@
             : prevRequiredRanks.get(st.id) || DEFAULT_REQUIRED_RANKS[st.id] || [];
           st.requiredRanks = source.filter((r) => finalRanks.includes(r));
         });
+
+        // 요일별 최소인력: 파일에 [요일별최소인력] 섹션이 있으면 적용, 없으면(구버전 파일) 기본값으로 채움
+        finalShifts.forEach((st) => {
+          const byId = parsedWeekdayCounts[st.id];
+          const byName = parsedWeekdayCounts[String(st.name || '').toUpperCase()];
+          const parsedCounts = byId || byName;
+          if (parsedCounts) {
+            const base = Math.max(0, Number(st.minCount) || 0);
+            const next = {};
+            DAYS_OF_WEEK.forEach((d) => {
+              const v = parsedCounts[d.id];
+              next[d.id] = v === null || v === undefined ? base : v;
+            });
+            st.weekdayMinCounts = next;
+          }
+          ensureWeekdayMinCounts(st);
+        });
+        state.useWeekdayMinCounts = parsedWeekdayUse;
 
         state.ranks = finalRanks;
         state.shiftTypes = finalShifts;
@@ -1489,6 +1575,7 @@
         function computeDayCellLayout(day) {
           if (!day) return { totalHeight: MIN_ROW_H, groups: [] };
           const dayData = dailyAssignments[day] || {};
+          const dow = new Date(year, month - 1, day).getDay();
           const innerW = CELL_W - CELL_PAD_X * 2;
           const groups = [];
           let contentH = CELL_PAD_TOP + DATE_ROW_H + 6;
@@ -1531,12 +1618,14 @@
                 ? lines.length * CHIP_H + (lines.length - 1) * CHIP_GAP_Y + 10
                 : 26;
             const groupH = SHIFT_HEADER_H + bodyH;
+            const dayMinCount = getShiftMinCount(st, dow);
 
             groups.push({
               shift: st,
               style,
+              minCount: dayMinCount,
               assignedCount: assigned.length,
-              isShort: st.minCount > 0 && assigned.length < st.minCount,
+              isShort: dayMinCount > 0 && assigned.length < dayMinCount,
               lines,
               groupH,
             });
@@ -1608,7 +1697,9 @@
 
         for (const st of state.shiftTypes) {
           const style = getShiftStyle(st.id);
-          const label = `${st.name} (최소 ${st.minCount}명)`;
+          const label = state.useWeekdayMinCounts
+            ? `${st.name} (요일별 최소)`
+            : `${st.name} (최소 ${st.minCount}명)`;
           ctx.font = `700 13px ${FONT_FAMILY}`;
           const pillW = ctx.measureText(label).width + 28;
 
@@ -1707,7 +1798,7 @@
             const innerW = CELL_W - CELL_PAD_X * 2;
 
             for (const group of layout.groups) {
-              const { shift, style, assignedCount, isShort, lines, groupH } = group;
+              const { shift, style, assignedCount, isShort, minCount: groupMinCount, lines, groupH } = group;
 
               drawRoundedRect(ctx, cellX + CELL_PAD_X, groupY, innerW, groupH, 6);
               ctx.fillStyle = '#FFFFFF';
@@ -1730,7 +1821,7 @@
               ctx.fillStyle = isShort ? '#DC2626' : style.hexText;
               ctx.textAlign = 'right';
               const countLabel = isShort
-                ? `${assignedCount}/${shift.minCount}명 (미달)`
+                ? `${assignedCount}/${groupMinCount}명 (미달)`
                 : `${assignedCount}명`;
               ctx.fillText(countLabel, cellX + CELL_PAD_X + innerW - 8, groupY + SHIFT_HEADER_H / 2 + 0.5);
 
@@ -2269,6 +2360,65 @@
                 })
                 .join('');
 
+        // 요일별 최소인력 지정 UI (토글 ON 일 때만 표시)
+        const weekdayTableHtml = !state.useWeekdayMinCounts
+          ? ''
+          : (() => {
+              const headCells = DAYS_OF_WEEK.map(
+                (d) =>
+                  `<th class="px-1 py-1 text-center text-[11px] font-bold ${
+                    d.id === 6 ? 'text-blue-600' : d.id === 0 ? 'text-rose-600' : 'text-slate-600'
+                  }">${d.label}</th>`
+              ).join('');
+
+              const bodyRows = state.shiftTypes
+                .map((st) => {
+                  const counts = ensureWeekdayMinCounts(st);
+                  const style = getShiftStyle(st.id);
+                  const cells = DAYS_OF_WEEK.map(
+                    (d) => `<td class="px-0.5 py-1 text-center">
+                      <input type="number" min="0" max="100" inputmode="numeric"
+                        data-action="edit-weekday-min" data-shift-id="${escapeHtml(st.id)}" data-dow="${d.id}"
+                        value="${counts[d.id]}"
+                        class="w-12 px-1 py-1 text-center text-xs font-bold bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-500"
+                        aria-label="${escapeHtml(st.name)} ${d.label}요일 최소 인력" title="${escapeHtml(st.name)} ${d.label}요일 최소 인력" />
+                    </td>`
+                  ).join('');
+                  return `<tr class="border-t border-slate-200">
+                    <th class="px-2 py-1 text-left whitespace-nowrap">
+                      <span class="px-1.5 py-0.5 rounded text-[11px] font-extrabold ${style.bg} ${style.text} ${style.border}">${escapeHtml(st.name)}</span>
+                    </th>${cells}</tr>`;
+                })
+                .join('');
+
+              const totalCells = DAYS_OF_WEEK.map((d) => {
+                const sum = state.shiftTypes.reduce(
+                  (acc, st) => acc + Number(ensureWeekdayMinCounts(st)[d.id] || 0),
+                  0
+                );
+                return `<td id="weekdayTotal-${d.id}" class="px-1 py-1 text-center text-xs font-extrabold text-teal-700">${sum}</td>`;
+              }).join('');
+
+              return `
+                <div class="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+                  <table class="w-full min-w-[430px] border-collapse">
+                    <thead>
+                      <tr class="bg-slate-100">
+                        <th class="px-2 py-1 text-left text-[11px] font-bold text-slate-600 whitespace-nowrap">근무형태</th>
+                        ${headCells}
+                      </tr>
+                    </thead>
+                    <tbody>${bodyRows}</tbody>
+                    <tfoot>
+                      <tr class="border-t-2 border-slate-300 bg-teal-50/50">
+                        <th class="px-2 py-1 text-left text-[11px] font-bold text-teal-800 whitespace-nowrap">요일별 합계</th>
+                        ${totalCells}
+                      </tr>
+                    </tfoot>
+                  </table>
+                </div>`;
+            })();
+
         container.innerHTML = `
           <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <!-- 1. 근무형태 및 최소 인력 설정 -->
@@ -2282,6 +2432,19 @@
                 </p>
               </div>
               <div id="shiftTypesList" class="space-y-2.5">${shiftListHtml}</div>
+              <div class="rounded-xl border border-slate-200 bg-slate-50/60 p-3 space-y-3">
+                <label class="flex items-start gap-2 cursor-pointer select-none">
+                  <input id="useWeekdayMinCountsToggle" type="checkbox"
+                    class="mt-0.5 w-4 h-4 accent-teal-600 cursor-pointer" ${state.useWeekdayMinCounts ? 'checked' : ''} />
+                  <span class="text-sm font-bold text-slate-800">
+                    요일별 최소인력 별도 지정
+                    <span class="block text-[11px] font-medium text-slate-500 mt-0.5">
+                      체크하면 월~일 요일별로 근무형태별 최소 인력을 따로 지정할 수 있습니다. 미체크 시에는 위의 최소 인력이 모든 요일에 그대로 적용됩니다.${state.useWeekdayMinCounts ? ' (현재는 아래 요일별 값이 적용 중)' : ''}
+                    </span>
+                  </span>
+                </label>
+                <div id="weekdayMinTable">${weekdayTableHtml}</div>
+              </div>
               <div class="pt-3 border-t border-slate-100 flex flex-wrap items-center gap-2">
                 <input id="newShiftNameInput" type="text" placeholder="새 근무명 (예: D, M, E4)"
                   class="flex-1 min-w-[130px] px-3 py-2 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-teal-500" />
@@ -2387,13 +2550,16 @@
             return;
           }
           const minVal = Math.max(0, Number(minInput.value) || 0);
-          state.shiftTypes.push({
+          const createdShift = {
             id: trimmed,
             name: trimmed,
             minCount: minVal,
             colorIdx: state.newShiftColorIdx % SHIFT_COLOR_PALETTE.length,
             requiredRanks: [],
-          });
+          };
+          // 새 근무형태는 7일 모두 기본 최소 인력으로 초기화
+          ensureWeekdayMinCounts(createdShift);
+          state.shiftTypes.push(createdShift);
           state.newShiftColorIdx += 1;
           state.employees.forEach((emp) => emp.allowedShifts.push(trimmed));
           renderSettingsTab();
@@ -2458,6 +2624,44 @@
             renderSettingsTab();
           }
         });
+
+        // 요일별 최소인력 토글 / 요일별 입력값
+        const weekdayToggle = document.getElementById('useWeekdayMinCountsToggle');
+        if (weekdayToggle) {
+          weekdayToggle.onchange = () => {
+            state.useWeekdayMinCounts = Boolean(weekdayToggle.checked);
+            if (state.useWeekdayMinCounts) {
+              state.shiftTypes.forEach((st) => ensureWeekdayMinCounts(st));
+            }
+            renderSettingsTab();
+          };
+        }
+
+        const weekdayTableEl = document.getElementById('weekdayMinTable');
+        if (weekdayTableEl) {
+          weekdayTableEl.addEventListener('change', (e) => {
+            const t = e.target;
+            if (!t || t.dataset.action !== 'edit-weekday-min') return;
+            const st = state.shiftTypes.find((s) => s.id === t.dataset.shiftId);
+            if (!st) return;
+            const counts = ensureWeekdayMinCounts(st);
+            const dow = Number(t.dataset.dow);
+            counts[dow] = Math.max(0, Number(t.value) || 0);
+            st.weekdayMinCounts = counts;
+            t.value = counts[dow];
+            // 요일별 합계 행만 갱신 (입력 중 포커스 유지)
+            DAYS_OF_WEEK.forEach((d) => {
+              const cell = document.getElementById(`weekdayTotal-${d.id}`);
+              if (!cell) return;
+              cell.textContent = String(
+                state.shiftTypes.reduce(
+                  (acc, s) => acc + Number(ensureWeekdayMinCounts(s)[d.id] || 0),
+                  0
+                )
+              );
+            });
+          });
+        }
 
         // 연차 추가/수정/삭제
         const addRankHandler = () => {
@@ -2650,7 +2854,8 @@
         const legendHtml = state.shiftTypes
           .map((st) => {
             const style = getShiftStyle(st.id);
-            return `<span class="px-2 py-0.5 rounded-md text-xs font-bold border ${style.bg} ${style.text} ${style.border}">${escapeHtml(st.name)} (최소 ${st.minCount}명)</span>`;
+            const minLabel = state.useWeekdayMinCounts ? '요일별 최소' : `최소 ${st.minCount}명`;
+            return `<span class="px-2 py-0.5 rounded-md text-xs font-bold border ${style.bg} ${style.text} ${style.border}">${escapeHtml(st.name)} (${minLabel})</span>`;
           })
           .join('');
 
@@ -2689,10 +2894,12 @@
                 const countBadges = state.shiftTypes
                   .map((st) => {
                     const cnt = (dayData[st.id] || []).length;
-                    const isShort = st.minCount > 0 && cnt < st.minCount;
+                    // 달력 그리드의 열 순서(일~토)가 곧 JS getDay() 값입니다.
+                    const dayMin = getShiftMinCount(st, dIdx);
+                    const isShort = dayMin > 0 && cnt < dayMin;
                     return `<span class="text-[10px] px-1.5 py-0.5 rounded font-bold whitespace-nowrap ${
                       isShort ? 'bg-rose-100 text-rose-700 ring-1 ring-rose-300' : 'bg-slate-100 text-slate-600'
-                    }" title="${escapeHtml(st.name)}: ${cnt}명 (최소 ${st.minCount}명)">${escapeHtml(st.name)} ${cnt}명</span>`;
+                    }" title="${escapeHtml(st.name)}: ${cnt}명 (최소 ${dayMin}명)">${escapeHtml(st.name)} ${cnt}명</span>`;
                   })
                   .join('');
 
