@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>간호사 교대근무 자동 배치기</title>
+  <title>간호사 시간표 설계 어시스턴트</title>
   <!-- Tailwind CSS CDN -->
   <script src="https://cdn.tailwindcss.com"></script>
   <!-- SheetJS (xlsx) CDN - 2시트 엑셀(.xlsx) 저장 및 업로드용 -->
@@ -66,7 +66,7 @@
         </div>
         <div class="min-w-0">
           <h1 class="text-sm sm:text-lg font-extrabold text-slate-900 tracking-tight flex items-center gap-2 truncate">
-            간호사 교대근무 자동 배치기
+            간호사 시간표 설계 어시스턴트
             <span class="hidden lg:inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold bg-teal-50 text-teal-700 border border-teal-200">
               최대 100명 · 최소인력 보장
             </span>
@@ -260,7 +260,7 @@
   <div id="guideModal" class="hidden fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
     <div class="bg-white rounded-2xl max-w-lg w-full p-6 shadow-xl space-y-4">
       <div class="flex items-center justify-between border-b border-slate-100 pb-3">
-        <h3 class="text-lg font-bold text-slate-900">간호사 교대근무 자동 배치기 사용 가이드</h3>
+        <h3 class="text-lg font-bold text-slate-900">간호사 시간표 설계 어시스턴트 사용 가이드</h3>
         <button id="closeGuideBtn" type="button" class="p-1 text-slate-400 hover:text-slate-700 rounded-lg cursor-pointer">
           <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
             <line x1="18" y1="6" x2="6" y2="18"></line>
@@ -1872,7 +1872,7 @@
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
         ctx.fillText(
-          '※ 본 근무표는 간호사 교대근무 자동 배치기로 생성되었으며, 게시판 인쇄 부착에 최적화된 고해상도(2배율) 이미지입니다.',
+          '※ 본 근무표는 간호사 시간표 설계 어시스턴트로 생성되었으며, 게시판 인쇄 부착에 최적화된 고해상도(2배율) 이미지입니다.',
           PADDING_X,
           footerY
         );
