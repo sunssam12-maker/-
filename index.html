@@ -277,6 +277,9 @@
             <strong>근무형태별 최소 인력 보장:</strong> 세부조건에서 입력한 인원수는 고정 인원이 아닌 <strong>최소 인력(명)</strong>입니다. 최소 인력을 우선 충족한 뒤 남은 출근자도 배제 규칙과 균형을 고려해 추가 배치됩니다.
           </li>
           <li>
+            <strong>근무형태별 필수 포함 직급(1명 이상):</strong> 세부조건의 근무형태마다 필수로 포함할 직급을 지정할 수 있습니다. 예를 들어 E1에 <strong>부팀장·팀장</strong>을 지정하면 매일 E1 근무자 중 최소 1명은 부팀장 또는 팀장으로 배치됩니다.
+          </li>
+          <li>
             <strong>엑셀(.xlsx) 2시트 &amp; CSV 양방향 저장/복원:</strong> 내려받은 <strong>엑셀(1시트: 시간표, 2시트: 직원및세부설정)</strong> 또는 <strong>CSV</strong> 파일을 다음 달에 그대로 업로드하면 모든 직원과 규칙이 자동 입력됩니다.
           </li>
           <li>
@@ -364,16 +367,22 @@
       const defaultNextMonth = nowDate.getMonth() + 2 > 12 ? 1 : nowDate.getMonth() + 2;
       const defaultYear = nowDate.getMonth() + 2 > 12 ? nowDate.getFullYear() + 1 : nowDate.getFullYear();
 
+      // 근무형태별 기본 필수 포함 직급 (1명 이상)
+      const DEFAULT_REQUIRED_RANKS = {
+        E1: ['부팀장', '팀장'],
+        E2: ['일반', '부팀장', '팀장'],
+      };
+
       const state = {
         activeTab: 'employees', // 'employees' | 'settings' | 'schedule'
         targetYear: defaultYear,
         targetMonth: defaultNextMonth,
         ranks: ['수습', '1년 미만', '2년 미만', '일반', '부팀장', '팀장'],
         shiftTypes: [
-          { id: 'E1', name: 'E1', minCount: 2, colorIdx: 0 },
-          { id: 'E2', name: 'E2', minCount: 2, colorIdx: 1 },
-          { id: 'E3', name: 'E3', minCount: 1, colorIdx: 2 },
-          { id: 'N', name: 'N', minCount: 2, colorIdx: 3 },
+          { id: 'E1', name: 'E1', minCount: 2, colorIdx: 0, requiredRanks: ['부팀장', '팀장'] },
+          { id: 'E2', name: 'E2', minCount: 2, colorIdx: 1, requiredRanks: ['일반', '부팀장', '팀장'] },
+          { id: 'E3', name: 'E3', minCount: 1, colorIdx: 2, requiredRanks: [] },
+          { id: 'N', name: 'N', minCount: 2, colorIdx: 3, requiredRanks: [] },
         ],
         transitionRules: [
           { id: 'rule-1', fromShift: 'N', toShift: 'E1', type: 'HARD' }, // 옵션 2: 절대 배제
@@ -423,6 +432,12 @@
       function getShiftName(shiftId) {
         const st = state.shiftTypes.find((s) => s.id === shiftId);
         return st ? st.name : shiftId;
+      }
+
+      // 근무형태별 '필수 포함 직급(1명 이상)' 목록 (항상 배열로 안전하게 반환)
+      function getRequiredRanks(shift) {
+        if (!shift || !Array.isArray(shift.requiredRanks)) return [];
+        return shift.requiredRanks.filter((r) => typeof r === 'string' && r.trim() !== '');
       }
 
       function showToast(type, title, detail = '') {
@@ -681,6 +696,13 @@
               todayShiftCounts[sId] = 0;
             });
 
+            // 특정 근무형태에 특정 직급이 몇 명 배정됐는지 당일 배정 현황 기준으로 계산
+            const countRankInShift = (sId, rankList) =>
+              workingToday.reduce(
+                (acc, e) => (todayChoice[e.id] === sId && rankList.includes(e.rank) ? acc + 1 : acc),
+                0
+              );
+
             // [Phase 1] 탐욕적 초기 배정 (전원 1개 근무형태 필수 배정)
             for (const item of prioritized) {
               const { emp, prevShift } = item;
@@ -707,6 +729,16 @@
                   const excess = curCnt - minCnt;
                   cost += excess * 220 + curCnt * 35;
                   if (minCnt === 0) cost += 400;
+                }
+
+                // 3-1순위: 근무형태별 필수 포함 직급(1명 이상) 우선 배치
+                const requiredRanks = getRequiredRanks(shift);
+                if (
+                  requiredRanks.length > 0 &&
+                  requiredRanks.includes(emp.rank) &&
+                  countRankInShift(sId, requiredRanks) === 0
+                ) {
+                  cost -= 120000;
                 }
 
                 // 4순위: 직원별 월간 특정 근무형태 편중 방지
@@ -810,6 +842,105 @@
                 }
               }
 
+              // 2-C. 필수 포함 직급 미충족 근무형태 보정 (해당 직급 인력 이동 -> 2인 스왑)
+              for (const reqShift of state.shiftTypes) {
+                const reqRanks = getRequiredRanks(reqShift);
+                if (reqRanks.length === 0) continue;
+                if (reqShift.minCount <= 0 && todayShiftCounts[reqShift.id] <= 0) continue;
+                if (countRankInShift(reqShift.id, reqRanks) > 0) continue;
+
+                // (1) 다른 근무형태에서 필수 직급 인력 1명 이동
+                let moveCandidate = null;
+                let moveDelta = Infinity;
+                for (const emp of workingToday) {
+                  const curS = todayChoice[emp.id];
+                  if (curS === reqShift.id) continue;
+                  if (!reqRanks.includes(emp.rank)) continue;
+                  if (!emp.allowedShifts.includes(reqShift.id)) continue;
+
+                  const curShiftObj = shiftMap.get(curS);
+                  if (!curShiftObj) continue;
+                  // 이동 후 현재 근무형태가 최소 인력 미달이 되면 제외
+                  if (todayShiftCounts[curS] - 1 < curShiftObj.minCount) continue;
+
+                  // 현재 근무형태의 필수 직급 조건을 깨는지 확인
+                  const curReqRanks = getRequiredRanks(curShiftObj);
+                  if (
+                    curReqRanks.length > 0 &&
+                    curReqRanks.includes(emp.rank) &&
+                    countRankInShift(curS, curReqRanks) <= 1
+                  ) {
+                    continue;
+                  }
+
+                  const prevShift = day > 1 ? empDailyShift[emp.id][day - 1] : null;
+                  if (isHardViolation(prevShift, reqShift.id)) continue;
+
+                  const delta =
+                    (isSoftViolation(prevShift, reqShift.id) ? 15000 : 0) +
+                    empShiftCounts[emp.id][reqShift.id] * 35 -
+                    empShiftCounts[emp.id][curS] * 35;
+                  if (delta < moveDelta) {
+                    moveDelta = delta;
+                    moveCandidate = emp;
+                  }
+                }
+
+                if (moveCandidate) {
+                  const oldS = todayChoice[moveCandidate.id];
+                  todayChoice[moveCandidate.id] = reqShift.id;
+                  todayShiftCounts[oldS] -= 1;
+                  todayShiftCounts[reqShift.id] += 1;
+                  improved = true;
+                  continue;
+                }
+
+                // (2) 필수 직급 인력과 2인 근무 맞교환
+                let swapPair = null;
+                let swapDelta = Infinity;
+                for (const outEmp of workingToday) {
+                  if (todayChoice[outEmp.id] !== reqShift.id) continue;
+                  if (reqRanks.includes(outEmp.rank)) continue;
+                  const prevOut = day > 1 ? empDailyShift[outEmp.id][day - 1] : null;
+
+                  for (const inEmp of workingToday) {
+                    if (inEmp.id === outEmp.id) continue;
+                    const inS = todayChoice[inEmp.id];
+                    if (inS === reqShift.id) continue;
+                    if (!reqRanks.includes(inEmp.rank)) continue;
+                    if (!inEmp.allowedShifts.includes(reqShift.id)) continue;
+                    if (!outEmp.allowedShifts.includes(inS)) continue;
+
+                    // 상대 근무형태의 필수 직급 조건을 깨는지 확인
+                    const inShiftObj = shiftMap.get(inS);
+                    const inReqRanks = getRequiredRanks(inShiftObj);
+                    if (inReqRanks.length > 0 && inReqRanks.includes(inEmp.rank)) {
+                      if (countRankInShift(inS, inReqRanks) <= 1) continue;
+                    }
+
+                    const prevIn = day > 1 ? empDailyShift[inEmp.id][day - 1] : null;
+                    if (isHardViolation(prevOut, inS)) continue;
+                    if (isHardViolation(prevIn, reqShift.id)) continue;
+
+                    const delta =
+                      (isSoftViolation(prevOut, inS) ? 15000 : 0) +
+                      (isSoftViolation(prevIn, reqShift.id) ? 15000 : 0) -
+                      (isSoftViolation(prevOut, reqShift.id) ? 15000 : 0) -
+                      (isSoftViolation(prevIn, inS) ? 15000 : 0);
+                    if (delta < swapDelta) {
+                      swapDelta = delta;
+                      swapPair = { outEmp, inEmp, inS };
+                    }
+                  }
+                }
+
+                if (swapPair) {
+                  todayChoice[swapPair.outEmp.id] = swapPair.inS;
+                  todayChoice[swapPair.inEmp.id] = reqShift.id;
+                  improved = true;
+                }
+              }
+
               if (!improved) break;
             }
 
@@ -851,6 +982,23 @@
                   type: 'UNDERSTAFFED',
                   dateStr,
                   message: `[최소 인력 미달] ${shift.name} 근무 최소 인력 ${shift.minCount}명 중 ${assignedCnt}명 배정 (${shortage}명 부족)`,
+                });
+              }
+            }
+
+            // 당일 근무형태별 필수 포함 직급(1명 이상) 충족 여부 검사
+            for (const shift of state.shiftTypes) {
+              const reqRanks = getRequiredRanks(shift);
+              if (reqRanks.length === 0) continue;
+              const assignedList = dailyAssignments[day][shift.id] || [];
+              if (shift.minCount <= 0 && assignedList.length === 0) continue;
+              const matchedRanks = assignedList.filter((e) => reqRanks.includes(e.rank)).length;
+              if (matchedRanks === 0) {
+                penaltyScore += 200000;
+                warnings.push({
+                  type: 'REQUIRED_RANK',
+                  dateStr,
+                  message: `[필수 직급 미충족] ${day}일 ${shift.name}: ${reqRanks.join(', ')} 중 1명 이상 필요하나 배치되지 않았습니다.`,
                 });
               }
             }
@@ -963,10 +1111,10 @@
         rows.push([]);
 
         rows.push(['[근무형태설정]']);
-        rows.push(['코드', '근무명', '최소인력', '색상키']);
+        rows.push(['코드', '근무명', '최소인력', '색상키', '필수직급']);
         state.shiftTypes.forEach((st) => {
           const pal = SHIFT_COLOR_PALETTE[st.colorIdx % SHIFT_COLOR_PALETTE.length];
-          rows.push([st.id, st.name, st.minCount, pal.id]);
+          rows.push([st.id, st.name, st.minCount, pal.id, getRequiredRanks(st).join('|')]);
         });
         rows.push([]);
 
@@ -1026,6 +1174,7 @@
             { wch: 14 },
             { wch: 26 },
             { wch: 26 },
+            { wch: 24 },
           ];
           XLSX.utils.book_append_sheet(wb, wsSettings, '직원및세부설정');
 
@@ -1103,8 +1252,16 @@
             const colorKey = (cells[3] || '').toLowerCase();
             const foundIdx = SHIFT_COLOR_PALETTE.findIndex((p) => p.id === colorKey);
             const colorIdx = foundIdx >= 0 ? foundIdx : parsedShifts.length % SHIFT_COLOR_PALETTE.length;
+            // 5번째 열(필수직급)이 있는 파일이면 읽고, 예전 파일(열 없음)이면 null 로 두어 기존 설정을 보존
+            const requiredRanks =
+              cells.length > 4
+                ? (cells[4] || '')
+                    .split(/[|,]/)
+                    .map((r) => r.trim())
+                    .filter(Boolean)
+                : null;
             if (!parsedShifts.some((s) => s.id === code)) {
-              parsedShifts.push({ id: code, name, minCount, colorIdx });
+              parsedShifts.push({ id: code, name, minCount, colorIdx, requiredRanks });
             }
           } else if (section === 'RULES') {
             if (first === '규칙유형') continue;
@@ -1180,6 +1337,15 @@
             return { ...r, fromShift: fromObj.id, toShift: toObj.id };
           })
           .filter(Boolean);
+
+        // 필수 포함 직급: 파일에 값이 있으면 그것을, 없으면 기존 상태/기본값을 유지하고 현재 연차 목록 밖의 값은 제거
+        const prevRequiredRanks = new Map(state.shiftTypes.map((st) => [st.id, getRequiredRanks(st)]));
+        finalShifts.forEach((st) => {
+          const source = Array.isArray(st.requiredRanks)
+            ? st.requiredRanks
+            : prevRequiredRanks.get(st.id) || DEFAULT_REQUIRED_RANKS[st.id] || [];
+          st.requiredRanks = source.filter((r) => finalRanks.includes(r));
+        });
 
         state.ranks = finalRanks;
         state.shiftTypes = finalShifts;
@@ -1988,30 +2154,52 @@
                   }" title="${pal.name} 색상"></button>`
             ).join('');
 
+            const requiredRanks = getRequiredRanks(st);
+            const rankChecks = state.ranks
+              .map(
+                (r) => `
+                  <label class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[11px] font-semibold cursor-pointer select-none ${
+                    requiredRanks.includes(r)
+                      ? 'bg-teal-50 border-teal-300 text-teal-800'
+                      : 'bg-white border-slate-200 text-slate-500 hover:border-slate-300'
+                  }" title="${escapeHtml(st.name)} 근무에 ${escapeHtml(r)} 1명 이상 포함">
+                    <input type="checkbox" data-action="toggle-required-rank" data-shift-id="${escapeHtml(st.id)}" data-rank="${escapeHtml(r)}"
+                      class="w-3 h-3 accent-teal-600 cursor-pointer" ${requiredRanks.includes(r) ? 'checked' : ''} />
+                    ${escapeHtml(r)}
+                  </label>`
+              )
+              .join('');
+
             return `
-              <div class="flex flex-wrap items-center justify-between gap-2.5 p-3 rounded-xl border border-slate-200 bg-slate-50/50">
-                <div class="flex items-center gap-2.5 flex-wrap">
-                  <input type="text" data-action="edit-shift-name" data-shift-id="${escapeHtml(st.id)}"
-                    value="${escapeHtml(st.name)}"
-                    class="w-20 px-2.5 py-1 rounded-lg text-xs font-extrabold border text-center focus:outline-none focus:ring-2 focus:ring-teal-500 ${style.bg} ${style.text} ${style.border}"
-                    title="근무형태 이름 수정" />
-                  <div class="flex items-center gap-1">${dots}</div>
+              <div class="flex flex-col gap-2.5 p-3 rounded-xl border border-slate-200 bg-slate-50/50">
+                <div class="flex flex-wrap items-center justify-between gap-2.5">
+                  <div class="flex items-center gap-2.5 flex-wrap">
+                    <input type="text" data-action="edit-shift-name" data-shift-id="${escapeHtml(st.id)}"
+                      value="${escapeHtml(st.name)}"
+                      class="w-20 px-2.5 py-1 rounded-lg text-xs font-extrabold border text-center focus:outline-none focus:ring-2 focus:ring-teal-500 ${style.bg} ${style.text} ${style.border}"
+                      title="근무형태 이름 수정" />
+                    <div class="flex items-center gap-1">${dots}</div>
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <span class="text-xs font-semibold text-teal-700">최소 인력:</span>
+                    <input type="number" min="0" max="100" data-action="edit-shift-min" data-shift-id="${escapeHtml(st.id)}"
+                      value="${st.minCount}"
+                      class="w-16 px-2 py-1 text-center font-bold text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500" />
+                    <span class="text-xs text-slate-500">명 이상</span>
+                    <button type="button" data-action="remove-shift" data-shift-id="${escapeHtml(st.id)}"
+                      ${state.shiftTypes.length <= 1 ? 'disabled' : ''}
+                      class="ml-1 p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg disabled:opacity-30 cursor-pointer"
+                      title="근무형태 삭제">
+                      <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                        <polyline points="3 6 5 6 21 6"></polyline>
+                        <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+                      </svg>
+                    </button>
+                  </div>
                 </div>
-                <div class="flex items-center gap-2">
-                  <span class="text-xs font-semibold text-teal-700">최소 인력:</span>
-                  <input type="number" min="0" max="100" data-action="edit-shift-min" data-shift-id="${escapeHtml(st.id)}"
-                    value="${st.minCount}"
-                    class="w-16 px-2 py-1 text-center font-bold text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500" />
-                  <span class="text-xs text-slate-500">명 이상</span>
-                  <button type="button" data-action="remove-shift" data-shift-id="${escapeHtml(st.id)}"
-                    ${state.shiftTypes.length <= 1 ? 'disabled' : ''}
-                    class="ml-1 p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg disabled:opacity-30 cursor-pointer"
-                    title="근무형태 삭제">
-                    <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-                      <polyline points="3 6 5 6 21 6"></polyline>
-                      <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
-                    </svg>
-                  </button>
+                <div class="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-200/80">
+                  <span class="text-[11px] font-bold text-slate-500 shrink-0">필수 포함 직급 (1명 이상):</span>
+                  ${rankChecks}
                 </div>
               </div>`;
           })
@@ -2089,6 +2277,8 @@
                 <h3 class="text-base font-bold text-slate-900">근무형태, 색상 및 최소 인력(명) 설정</h3>
                 <p class="text-xs text-slate-500 mt-1">
                   설정한 인원수는 고정 인원이 아닌 <strong class="text-teal-700">최소 인력(이상 배치)</strong> 기준입니다. 최소 인력을 채운 뒤 남은 당일 출근자도 배제 규칙과 균형을 고려해 추가 배치됩니다.
+                  <br class="hidden sm:block" />
+                  <strong class="text-teal-700">필수 포함 직급</strong>을 체크하면 해당 근무형태에 매일 지정 직급 중 최소 1명이 포함되도록 배치됩니다.
                 </p>
               </div>
               <div id="shiftTypesList" class="space-y-2.5">${shiftListHtml}</div>
@@ -2202,6 +2392,7 @@
             name: trimmed,
             minCount: minVal,
             colorIdx: state.newShiftColorIdx % SHIFT_COLOR_PALETTE.length,
+            requiredRanks: [],
           });
           state.newShiftColorIdx += 1;
           state.employees.forEach((emp) => emp.allowedShifts.push(trimmed));
@@ -2230,6 +2421,16 @@
               return;
             }
             st.name = newName;
+            renderSettingsTab();
+          } else if (t.dataset.action === 'toggle-required-rank') {
+            const rank = t.dataset.rank;
+            if (!rank) return;
+            if (!Array.isArray(st.requiredRanks)) st.requiredRanks = [];
+            if (t.checked) {
+              if (!st.requiredRanks.includes(rank)) st.requiredRanks.push(rank);
+            } else {
+              st.requiredRanks = st.requiredRanks.filter((r) => r !== rank);
+            }
             renderSettingsTab();
           }
         });
@@ -2286,6 +2487,11 @@
             state.employees.forEach((emp) => {
               if (emp.rank === oldRank) emp.rank = newRank;
             });
+            state.shiftTypes.forEach((st) => {
+              if (Array.isArray(st.requiredRanks)) {
+                st.requiredRanks = st.requiredRanks.map((r) => (r === oldRank ? newRank : r));
+              }
+            });
           }
         });
 
@@ -2297,6 +2503,11 @@
           state.ranks.splice(idx, 1);
           state.employees.forEach((emp) => {
             if (emp.rank === removed) emp.rank = state.ranks[0];
+          });
+          state.shiftTypes.forEach((st) => {
+            if (Array.isArray(st.requiredRanks)) {
+              st.requiredRanks = st.requiredRanks.filter((r) => r !== removed);
+            }
           });
           renderSettingsTab();
         });
