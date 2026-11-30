@@ -271,7 +271,7 @@
       <div class="text-sm text-slate-600 space-y-3 leading-relaxed">
         <ol class="list-decimal pl-5 space-y-2">
           <li>
-            <strong>근무 요일 전원 필수 출근:</strong> 직원의 근무 요일(월~일) 중 체크된 날은 <strong>반드시 하나의 근무형태로 출근</strong>하며, 체크되지 않은 요일은 무조건 휴무 처리됩니다.
+            <strong>근무 요일 전원 필수 출근:</strong> 직원의 근무 요일(월~일) 중 체크된 날은 <strong>반드시 하나의 근무형태로 출근</strong>하며, 체크되지 않은 요일은 무조건 휴무 처리됩니다. 요일을 정할 수 없는 직원은 <strong>고정휴무 없음</strong>을 체크하고 <strong>주 N일 휴무</strong>를 정하면, 주(월~일)마다 그 일수만큼 자동으로 휴무일을 배정합니다(월초·월말 부분 주는 일수에 비례).
           </li>
           <li>
             <strong>근무형태별 최소 인력 보장:</strong> 세부조건에서 입력한 인원수는 고정 인원이 아닌 <strong>최소 인력(명)</strong>입니다. 최소 인력을 우선 충족한 뒤 남은 출근자도 배제 규칙과 균형을 고려해 추가 배치됩니다.
@@ -406,6 +406,8 @@
           rank: state.ranks.includes('일반') ? '일반' : state.ranks[0] || '일반',
           allowedShifts: [...shifts],
           workDays: [1, 2, 3, 4, 5, 6, 0], // 기본: 월~일 전체 출근 가능
+          noFixedOffDays: false, // 고정휴무 없음(유동 근무): 요일 고정 없이 주당 휴무일수로 배정
+          weeklyOffDays: 1, // 고정휴무 없음일 때 주당 휴무 일수 (0~6)
         };
       }
 
@@ -439,6 +441,38 @@
       function getRequiredRanks(shift) {
         if (!shift || !Array.isArray(shift.requiredRanks)) return [];
         return shift.requiredRanks.filter((r) => typeof r === 'string' && r.trim() !== '');
+      }
+
+      // 주당 휴무 일수 정규화 (0~6일, 값이 없으면 기본 1일)
+      const MAX_WEEKLY_OFF_DAYS = 6;
+      function normalizeWeeklyOffDays(value) {
+        if (value === undefined || value === null || String(value).trim() === '') return 1;
+        const num = Math.floor(Number(value));
+        if (!Number.isFinite(num)) return 1;
+        return Math.min(MAX_WEEKLY_OFF_DAYS, Math.max(0, num));
+      }
+
+      // 직원 객체의 '고정휴무 없음 / 주간 휴무일수' 필드를 항상 안전한 기본값으로 보정
+      //  - 구버전 파일·기존 샘플 데이터에 필드가 없으면 noFixedOffDays:false, weeklyOffDays:1 로 정규화됩니다.
+      function normalizeEmployeeFields(emp) {
+        const source = emp || {};
+        const workDays = Array.isArray(source.workDays)
+          ? [...new Set(source.workDays.map((d) => Number(d)).filter((d) => DAY_ID_TO_LABEL[d] !== undefined))]
+          : [];
+        const rawNoFixed = source.noFixedOffDays;
+        const noFixedOffDays =
+          rawNoFixed === true ||
+          rawNoFixed === 'true' ||
+          rawNoFixed === 'Y' ||
+          rawNoFixed === 'y' ||
+          rawNoFixed === 1;
+        return {
+          ...source,
+          allowedShifts: Array.isArray(source.allowedShifts) ? [...source.allowedShifts] : [],
+          workDays,
+          noFixedOffDays,
+          weeklyOffDays: normalizeWeeklyOffDays(source.weeklyOffDays),
+        };
       }
 
       // 근무형태의 요일별 최소인력(7일 전체)을 항상 완전한 객체로 보정해 반환
@@ -589,21 +623,24 @@
         const shiftMap = new Map(state.shiftTypes.map((st) => [st.id, st]));
         const shiftIds = state.shiftTypes.map((st) => st.id);
 
-        // 직원 데이터 정규화
-        const normalizedEmployees = state.employees.map((emp, idx) => ({
-          ...emp,
-          name: (emp.name || '').trim() || `간호사${idx + 1}`,
-          allowedShifts: emp.allowedShifts.filter((sId) => shiftMap.has(sId)),
-        }));
+        // 직원 데이터 정규화 (구버전 데이터는 고정근무 기본값으로 보정)
+        const normalizedEmployees = state.employees.map((emp, idx) => {
+          const base = normalizeEmployeeFields(emp);
+          return {
+            ...base,
+            name: (emp.name || '').trim() || `간호사${idx + 1}`,
+            allowedShifts: base.allowedShifts.filter((sId) => shiftMap.has(sId)),
+          };
+        });
 
-        // 가능 근무형태가 하나도 선택되지 않았으나 근무 요일이 있는 직원 (경고 대상)
+        // 가능 근무형태가 하나도 선택되지 않았으나 출근 대상인 직원 (경고 대상)
         const noShiftEmployees = normalizedEmployees.filter(
-          (emp) => emp.allowedShifts.length === 0 && emp.workDays.length > 0
+          (emp) => emp.allowedShifts.length === 0 && (emp.noFixedOffDays || emp.workDays.length > 0)
         );
 
-        // 실제 배치 가능한 직원
+        // 실제 배치 가능한 직원 (고정 요일 근무자 또는 고정휴무 없음 직원)
         const validEmployees = normalizedEmployees.filter(
-          (emp) => emp.allowedShifts.length > 0 && emp.workDays.length > 0
+          (emp) => emp.allowedShifts.length > 0 && (emp.noFixedOffDays || emp.workDays.length > 0)
         );
 
         const year = state.targetYear;
@@ -616,14 +653,14 @@
             warnings.push({
               type: 'NO_SHIFT',
               dateStr: '전체',
-              message: `[가능 근무형태 미선택] ${emp.name}(${emp.rank}): 근무 요일이 지정되어 있으나 선택 가능한 근무형태가 비어 있어 배치할 수 없습니다.`,
+              message: `[가능 근무형태 미선택] ${emp.name}(${emp.rank}): 근무 항목(근무 요일/고정휴무 없음)은 설정되어 있으나 선택 가능한 근무형태가 비어 있어 배치할 수 없습니다.`,
             });
           });
           if (warnings.length === 0) {
             warnings.push({
               type: 'CRITICAL',
               dateStr: '전체',
-              message: '근무 가능한 직원(가능 근무형태 1개 이상 및 근무 요일 1개 이상 선택)이 최소 1명 이상 필요합니다.',
+              message: '근무 가능한 직원(가능 근무형태 1개 이상 및 근무 요일 1개 이상 또는 고정휴무 없음 설정)이 최소 1명 이상 필요합니다.',
             });
           }
 
@@ -658,6 +695,143 @@
         let bestSolution = null;
         let lowestPenalty = Infinity;
 
+        // =====================================================================
+        // 유동 휴무(고정휴무 없음) 직원의 주간 휴무일 계획
+        //  - 달력을 월~일 주 단위로 나누고, 온전한 7일 주는 설정한 주당 휴무일수 그대로,
+        //    월초·월말의 부분 주(일수 len < 7)는 비례(반올림, Math.round(weeklyOffDays * len / 7))
+        //    로 목표 휴무일을 정합니다. 주 0일이면 휴무 없이 매일 출근합니다.
+        //  - 어느 요일에 쉬게 할지는 그 날짜의 필요 최소 인력 여유, 필수 직급 커버,
+        //    연속 휴무 회피를 함께 점수화해 여유가 큰 날부터 휴무로 배정합니다.
+        // =====================================================================
+        const dayDow = {};
+        const weekOfDay = {};
+        const monthWeeks = [];
+        for (let day = 1; day <= daysInMonth; day++) {
+          dayDow[day] = new Date(year, month - 1, day).getDay();
+        }
+        {
+          const weekByMonday = new Map();
+          for (let day = 1; day <= daysInMonth; day++) {
+            const d = new Date(year, month - 1, day);
+            const monday = new Date(d);
+            monday.setDate(d.getDate() - ((d.getDay() + 6) % 7)); // 월요일 기준 주 시작
+            const key = `${monday.getFullYear()}-${monday.getMonth() + 1}-${monday.getDate()}`;
+            if (!weekByMonday.has(key)) {
+              const week = { days: [], len: 0 };
+              weekByMonday.set(key, week);
+              monthWeeks.push(week);
+            }
+            weekByMonday.get(key).days.push(day);
+          }
+          monthWeeks.forEach((week) => {
+            week.len = week.days.length;
+            week.days.forEach((day) => {
+              weekOfDay[day] = week;
+            });
+          });
+        }
+
+        // 해당 날짜(요일)에 필요한 최소 출근 인원 합계
+        const totalMinNeeded = (day) =>
+          state.shiftTypes.reduce((acc, st) => acc + Math.max(0, getShiftMinCount(st, dayDow[day])), 0);
+
+        const flexibleEmployees = validEmployees.filter((emp) => emp.noFixedOffDays);
+
+        function buildFlexibleOffPlan() {
+          const offDays = {};
+          flexibleEmployees.forEach((emp) => {
+            offDays[emp.id] = new Set();
+          });
+          const planWarnings = [];
+          if (flexibleEmployees.length === 0) {
+            return { offDays, planWarnings, fixedWorkersByDay: null, flexWorkingByDay: null };
+          }
+
+          // 날짜별 가용 인원(고정 요일 근무자 + 유동 근무자)과 직급별 인원
+          const fixedWorkersByDay = {};
+          const flexWorkingByDay = {};
+          const rankAvail = {};
+          for (let day = 1; day <= daysInMonth; day++) {
+            const fixed = validEmployees.filter(
+              (emp) => !emp.noFixedOffDays && emp.workDays.includes(dayDow[day])
+            );
+            const rankMap = {};
+            fixed.forEach((emp) => {
+              rankMap[emp.rank] = (rankMap[emp.rank] || 0) + 1;
+            });
+            flexibleEmployees.forEach((emp) => {
+              rankMap[emp.rank] = (rankMap[emp.rank] || 0) + 1;
+            });
+            fixedWorkersByDay[day] = fixed.length;
+            flexWorkingByDay[day] = flexibleEmployees.length;
+            rankAvail[day] = rankMap;
+          }
+
+          // 이 직원이 그 날 휴무가 될 때 필수 포함 직급 커버가 깨지는지 확인
+          const requiredRankPenalty = (day, emp) => {
+            let penalty = 0;
+            for (const st of state.shiftTypes) {
+              const reqRanks = getRequiredRanks(st);
+              if (reqRanks.length === 0) continue;
+              if (getShiftMinCount(st, dayDow[day]) <= 0) continue;
+              const covered = reqRanks.some(
+                (r) => (rankAvail[day][r] || 0) - (r === emp.rank ? 1 : 0) > 0
+              );
+              if (!covered) penalty += 260;
+            }
+            return penalty;
+          };
+
+          const employeeOrder = [...flexibleEmployees].sort(() => Math.random() - 0.5);
+          monthWeeks.forEach((week) => {
+            employeeOrder.forEach((emp) => {
+              const targetOff = Math.max(
+                0,
+                Math.min(week.len, Math.round((emp.weeklyOffDays * week.len) / 7))
+              );
+              for (let pick = 0; pick < targetOff; pick++) {
+                let bestDay = null;
+                let bestScore = -Infinity;
+                for (const day of week.days) {
+                  if (offDays[emp.id].has(day)) continue;
+                  const availableAfter = fixedWorkersByDay[day] + flexWorkingByDay[day] - 1;
+                  const slack = availableAfter - totalMinNeeded(day);
+                  const adjacent = week.days.some(
+                    (d) => Math.abs(d - day) === 1 && offDays[emp.id].has(d)
+                  );
+                  const score =
+                    slack * 120 - (adjacent ? 45 : 0) - requiredRankPenalty(day, emp) + Math.random() * 6;
+                  if (score > bestScore) {
+                    bestScore = score;
+                    bestDay = day;
+                  }
+                }
+                if (bestDay === null) break;
+                offDays[emp.id].add(bestDay);
+                flexWorkingByDay[bestDay] -= 1;
+                rankAvail[bestDay][emp.rank] = Math.max(0, (rankAvail[bestDay][emp.rank] || 0) - 1);
+              }
+            });
+          });
+
+          // 주간 휴무일수를 맞추느라 해당 날짜 최소 인력이 부족해지는 경우 명확히 알립니다.
+          for (let day = 1; day <= daysInMonth; day++) {
+            const needed = totalMinNeeded(day);
+            const available = fixedWorkersByDay[day] + flexWorkingByDay[day];
+            if (needed <= 0 || available >= needed) continue;
+            const offNames = flexibleEmployees
+              .filter((emp) => offDays[emp.id].has(day))
+              .map((emp) => `${emp.name}(${emp.rank})`);
+            planWarnings.push({
+              type: 'FLEX_OFF_SHORTFALL',
+              dateStr: `${month}월 ${day}일 (${DAY_ID_TO_LABEL[dayDow[day]]})`,
+              message: `[유동 휴무로 인한 인력 부족] 주간 휴무 배정으로 출근 가능 인원이 ${available}명으로, 최소 필요 인원 ${needed}명보다 ${needed - available}명 부족합니다.${offNames.length > 0 ? ` (휴무: ${offNames.join(', ')})` : ''}`,
+            });
+          }
+
+          return { offDays, planWarnings, fixedWorkersByDay, flexWorkingByDay };
+        }
+
         for (let trial = 0; trial < NUM_TRIALS; trial++) {
           const dailyAssignments = {};
           const empDailyShift = {};
@@ -676,13 +850,20 @@
           const warnings = [];
           let penaltyScore = 0;
 
+          // 이번 시도(trial)의 유동 휴무 배치 계획
+          const flexPlan = buildFlexibleOffPlan();
+          const flexOffDays = flexPlan.offDays;
+          const flexFixedWorkersByDay = flexPlan.fixedWorkersByDay;
+          const flexWorkingByDay = flexPlan.flexWorkingByDay;
+          flexPlan.planWarnings.forEach((w) => warnings.push(w));
+
           // 가능 근무형태 미선택 직원 경고
           noShiftEmployees.forEach((emp) => {
             penaltyScore += 50000;
             warnings.push({
               type: 'NO_SHIFT',
               dateStr: '전체',
-              message: `[가능 근무형태 미선택] ${emp.name}(${emp.rank}): 근무 요일이 설정되어 있으나 가능한 근무형태가 비어 있어 출근 배치가 불가능합니다.`,
+              message: `[가능 근무형태 미선택] ${emp.name}(${emp.rank}): 근무 항목(근무 요일/고정휴무 없음)은 설정되어 있으나 가능한 근무형태가 비어 있어 출근 배치가 불가능합니다.`,
             });
           });
 
@@ -699,8 +880,55 @@
               dailyAssignments[day][sId] = [];
             });
 
-            // [핵심 원칙 1] 휴무 요일이 아닌 날은 전원 필수 출근, 휴무 요일은 무조건 휴무
-            const workingToday = validEmployees.filter((emp) => emp.workDays.includes(dow));
+            // [핵심 원칙 1] 고정 요일 직원: 근무 요일이 아닌 날은 무조건 휴무 / 유동 직원: 주간 계획에 따라 휴무
+            let workingToday = validEmployees.filter((emp) =>
+              emp.noFixedOffDays
+                ? !(flexOffDays[emp.id] && flexOffDays[emp.id].has(day))
+                : emp.workDays.includes(dow)
+            );
+
+            // [유동 휴무 보정] 전날 근무(나이트 등) 때문에 오늘 가능한 근무형태가 모두 배제 규칙에 걸리는
+            // 경우에는 같은 주의 뒤쪽 휴무일과 자리를 맞바꿔 오늘을 휴무로 돌립니다.
+            // (나이트 다음날 휴무 배정이 자연스럽게 되도록 하는 보정)
+            if (flexibleEmployees.length > 0 && day > 1) {
+              const week = weekOfDay[day];
+              const neededToday = totalMinNeeded(day);
+              const swapCandidates = [...workingToday].sort(() => Math.random() - 0.5);
+              let swapsDone = 0;
+              for (const emp of swapCandidates) {
+                if (swapsDone >= 3) break;
+                if (!emp.noFixedOffDays) continue;
+                const prevShift = empDailyShift[emp.id][day - 1];
+                if (!prevShift) continue;
+                const safeOptions = emp.allowedShifts.filter((sId) => !isHardViolation(prevShift, sId));
+                const cleanOptions = safeOptions.filter((sId) => !isSoftViolation(prevShift, sId));
+                if (cleanOptions.length > 0) continue; // 배제 규칙을 피할 선택지가 있으면 그대로 근무
+                const isHardOnly = safeOptions.length === 0;
+                // SOFT 상황에서는 인력 부족을 새로 만들지 않을 때만 교체
+                if (!isHardOnly && workingToday.length - 1 < neededToday) continue;
+                const offCandidates = week.days.filter((d) => d > day && flexOffDays[emp.id].has(d));
+                if (offCandidates.length === 0) continue;
+
+                let targetDay = null;
+                let bestSlack = -Infinity;
+                for (const d of offCandidates) {
+                  const slack =
+                    flexFixedWorkersByDay[d] + flexWorkingByDay[d] - totalMinNeeded(d) + Math.random() * 2;
+                  if (slack > bestSlack) {
+                    bestSlack = slack;
+                    targetDay = d;
+                  }
+                }
+                if (targetDay === null) continue;
+
+                flexOffDays[emp.id].delete(targetDay);
+                flexOffDays[emp.id].add(day);
+                flexWorkingByDay[day] -= 1;
+                flexWorkingByDay[targetDay] += 1;
+                workingToday = workingToday.filter((e) => e.id !== emp.id);
+                swapsDone += 1;
+              }
+            }
 
             // 제약이 까다로운 직원 우선 정렬 (단일 근무 고정 -> HARD 회피 가능 선택지 적은 순 -> 가능 근무 수 적은 순)
             const prioritized = workingToday
@@ -1059,6 +1287,8 @@
               rank: emp.rank,
               totalDays: empTotalCount[emp.id],
               shiftCounts: empShiftCounts[emp.id],
+              noFixedOffDays: emp.noFixedOffDays,
+              weeklyOffDays: emp.weeklyOffDays,
             }));
 
             bestSolution = {
@@ -1178,17 +1408,20 @@
         rows.push([]);
 
         rows.push(['[직원목록]']);
-        rows.push(['번호', '이름', '연차', '가능근무형태', '근무가능요일']);
+        rows.push(['번호', '이름', '연차', '가능근무형태', '근무가능요일', '고정휴무없음', '주간휴무일수']);
         state.employees.forEach((emp, idx) => {
-          const orderedDays = DAYS_OF_WEEK.filter((d) => emp.workDays.includes(d.id))
+          const normalized = normalizeEmployeeFields(emp);
+          const orderedDays = DAYS_OF_WEEK.filter((d) => normalized.workDays.includes(d.id))
             .map((d) => d.label)
             .join('|');
           rows.push([
             idx + 1,
             (emp.name || '').trim(),
             emp.rank,
-            emp.allowedShifts.join('|'),
+            (emp.allowedShifts || []).join('|'),
             orderedDays,
+            normalized.noFixedOffDays ? 'Y' : 'N',
+            normalized.weeklyOffDays,
           ]);
         });
         return rows;
@@ -1350,7 +1583,16 @@
             const empRank = cells[2] || '';
             const rawShifts = cells[3] || '';
             const rawDays = cells[4] || '';
-            if (!empName && !empRank && !rawShifts && !rawDays) continue;
+            // 6·7번째 열(고정휴무없음, 주간휴무일수)이 있는 파일이면 읽고,
+            // 구버전 파일(열 없음)이면 기본값(고정휴무 없음 미체크, 주 1일)으로 불러옵니다.
+            const rawNoFixed = (cells[5] || '').trim().toUpperCase();
+            const noFixedOffDays = ['Y', 'TRUE', '1', 'O', 'YES', '예'].includes(rawNoFixed);
+            const weeklyRaw = cells[6];
+            const weeklyOffDays =
+              weeklyRaw === undefined || weeklyRaw === null || String(weeklyRaw).trim() === ''
+                ? 1
+                : normalizeWeeklyOffDays(weeklyRaw);
+            if (!empName && !empRank && !rawShifts && !rawDays && !noFixedOffDays) continue;
 
             const allowedShifts = rawShifts
               .split(/[|,]/)
@@ -1368,6 +1610,8 @@
               rank: empRank,
               allowedShifts,
               workDays,
+              noFixedOffDays,
+              weeklyOffDays,
             });
           }
         }
@@ -1971,22 +2215,58 @@
               })
               .join('');
 
+            const flexMode = emp.noFixedOffDays === true;
+            const weeklyOffDays = normalizeWeeklyOffDays(emp.weeklyOffDays);
+
             const dayBtns = DAYS_OF_WEEK.map((d) => {
-              const selected = emp.workDays.includes(d.id);
+              const selected = !flexMode && emp.workDays.includes(d.id);
               const isWeekend = d.id === 0 || d.id === 6;
+              const title = flexMode
+                ? '유동 근무: 요일 고정 없이 주간 휴무일수로 자동 배정됩니다'
+                : selected
+                  ? `${d.label}요일 필수 출근`
+                  : `${d.label}요일 무조건 휴무`;
               return `
                 <button type="button" data-action="toggle-day" data-emp-id="${emp.id}" data-day-id="${d.id}"
-                  class="w-7 h-7 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center justify-center ${
-                    selected
-                      ? isWeekend
-                        ? 'bg-rose-500 text-white'
-                        : 'bg-teal-600 text-white'
-                      : 'bg-slate-100 text-slate-400 hover:bg-slate-200 line-through'
+                  ${flexMode ? 'disabled aria-disabled="true" tabindex="-1"' : ''}
+                  class="w-7 h-7 rounded-lg text-xs font-bold transition-all flex items-center justify-center ${
+                    flexMode
+                      ? 'cursor-not-allowed bg-slate-50 text-slate-300 border border-dashed border-slate-200'
+                      : selected
+                        ? isWeekend
+                          ? 'cursor-pointer bg-rose-500 text-white'
+                          : 'cursor-pointer bg-teal-600 text-white'
+                        : 'cursor-pointer bg-slate-100 text-slate-400 hover:bg-slate-200 line-through'
                   }"
-                  title="${selected ? `${d.label}요일 필수 출근` : `${d.label}요일 무조건 휴무`}">
+                  title="${title}">
                   ${d.label}
                 </button>`;
             }).join('');
+
+            // 고정휴무 없음(유동 근무) 설정 UI: 체크 시 요일 버튼 비활성 + 주 N일 휴무 입력
+            const flexControlHtml = `
+              <div class="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1.5">
+                <label class="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[11px] font-bold cursor-pointer select-none ${
+                  flexMode
+                    ? 'bg-teal-50 border-teal-300 text-teal-800'
+                    : 'bg-white border-slate-200 text-slate-500 hover:border-slate-300'
+                }" title="체크하면 요일을 고정하지 않고, 주(월~일) 단위로 휴무일수를 정해 자동 배정합니다">
+                  <input type="checkbox" data-action="toggle-no-fixed-off" data-emp-id="${emp.id}"
+                    class="w-3.5 h-3.5 accent-teal-600 cursor-pointer" ${flexMode ? 'checked' : ''} />
+                  고정휴무 없음
+                </label>
+                ${flexMode
+                  ? `<label class="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-teal-200 bg-teal-50/70 text-[11px] font-bold text-teal-800">
+                      주
+                      <input type="number" min="0" max="6" step="1" inputmode="numeric"
+                        data-action="edit-weekly-off" data-emp-id="${emp.id}" value="${weeklyOffDays}"
+                        class="w-11 px-1 py-0.5 text-center text-xs font-extrabold bg-white border border-teal-300 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-500"
+                        aria-label="주당 휴무 일수" title="주당 휴무 일수 (0~6일)" />
+                      일 휴무
+                    </label>
+                    <span class="text-[10px] text-slate-400 leading-tight">유동 근무 · 월~일 주 단위 자동 배정</span>`
+                  : ''}
+              </div>`;
 
             return `
               <tr class="hover:bg-slate-50/80 transition-colors">
@@ -2007,6 +2287,7 @@
                 </td>
                 <td class="py-3 px-4">
                   <div class="flex items-center gap-1">${dayBtns}</div>
+                  ${flexControlHtml}
                 </td>
                 <td class="py-3 px-4 text-center">
                   <button type="button" data-action="remove-emp" data-emp-id="${emp.id}"
@@ -2064,6 +2345,7 @@
               </h2>
               <p class="text-xs sm:text-sm text-slate-500 mt-1">
                 • <strong>근무 요일</strong>에 선택된 요일은 <strong class="text-teal-700">반드시 출근</strong>하며, 선택하지 않은 요일은 <strong class="text-rose-600">무조건 휴무</strong>입니다.<br class="sm:hidden" />
+                • <strong>고정휴무 없음</strong>을 체크하면 요일을 고정하지 않고 <strong class="text-teal-700">주 N일 휴무</strong>만큼 매주(월~일) 자동으로 휴무일을 배정합니다. (요일 버튼은 비활성화)<br class="sm:hidden" />
                 • <strong>가능 근무형태</strong>를 여러 개 선택하면 해당 근무 중 하나로 출근합니다.
               </p>
             </div>
@@ -2097,7 +2379,7 @@
                     <th class="py-3.5 px-4 min-w-[130px]">이름</th>
                     <th class="py-3.5 px-4 min-w-[130px]">연차 / 직급</th>
                     <th class="py-3.5 px-4 min-w-[220px]">가능 근무형태 <span class="text-slate-400 font-normal">(복수 선택)</span></th>
-                    <th class="py-3.5 px-4 min-w-[260px]">근무 요일 <span class="text-slate-400 font-normal">(선택=필수출근, 미선택=휴무)</span></th>
+                    <th class="py-3.5 px-4 min-w-[300px]">근무 요일 <span class="text-slate-400 font-normal">(선택=필수출근, 미선택=휴무 / 고정휴무 없음=유동)</span></th>
                     <th class="py-3.5 px-4 w-14 text-center">삭제</th>
                   </tr>
                 </thead>
@@ -2170,6 +2452,8 @@
               rank,
               allowedShifts: allowedShifts.length > 0 ? allowedShifts : shiftIds,
               workDays,
+              noFixedOffDays: false,
+              weeklyOffDays: 1,
             };
           });
           updateHeaderBadges();
@@ -2192,6 +2476,19 @@
           if (target.dataset.action === 'emp-rank') {
             const emp = state.employees.find((em) => em.id === target.dataset.empId);
             if (emp) emp.rank = target.value;
+          } else if (target.dataset.action === 'toggle-no-fixed-off') {
+            const emp = state.employees.find((em) => em.id === target.dataset.empId);
+            if (emp) {
+              emp.noFixedOffDays = Boolean(target.checked);
+              emp.weeklyOffDays = normalizeWeeklyOffDays(emp.weeklyOffDays);
+              renderEmployeesTab();
+            }
+          } else if (target.dataset.action === 'edit-weekly-off') {
+            const emp = state.employees.find((em) => em.id === target.dataset.empId);
+            if (emp) {
+              emp.weeklyOffDays = normalizeWeeklyOffDays(target.value);
+              renderEmployeesTab();
+            }
           }
         });
 
@@ -2211,6 +2508,7 @@
             }
             renderEmployeesTab();
           } else if (action === 'toggle-day' && emp) {
+            if (emp.noFixedOffDays) return; // 고정휴무 없음(유동 근무)일 때는 요일 고정 불가
             const dId = Number(btn.dataset.dayId);
             if (emp.workDays.includes(dId)) {
               emp.workDays = emp.workDays.filter((id) => id !== dId);
@@ -2955,7 +3253,11 @@
               .join('');
             return `
               <tr class="hover:bg-slate-50">
-                <td class="py-2 px-3 font-bold text-slate-800 whitespace-nowrap">${escapeHtml(st.name)}</td>
+                <td class="py-2 px-3 font-bold text-slate-800 whitespace-nowrap">${escapeHtml(st.name)}${
+                  st.noFixedOffDays
+                    ? ` <span class="ml-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-teal-50 text-teal-700 border border-teal-200" title="고정휴무 없음 · 주 ${st.weeklyOffDays}일 휴무">유동 주${st.weeklyOffDays}일 휴무</span>`
+                    : ''
+                }</td>
                 <td class="py-2 px-3 text-slate-600 text-xs whitespace-nowrap">${escapeHtml(st.rank)}</td>
                 ${shiftCols}
                 <td class="py-2 px-3 text-center font-extrabold text-teal-700">${st.totalDays}일</td>
